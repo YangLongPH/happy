@@ -46,6 +46,23 @@ describe('buildLauncherScript', () => {
         expect(script.trimEnd().split('\n').pop()).toBe(`exec 'node' 'index.mjs' 'claude'`);
     });
 
+    it('drops parent Claude Code markers and herdr caller ids', () => {
+        const script = buildLauncherScript({
+            argv: ['node'],
+            cwd: '/tmp',
+            env: {
+                CLAUDE_CODE_CHILD_SESSION: '1',
+                CLAUDECODE: '1',
+                CLAUDE_CODE_SESSION_ID: 'abc',
+                HERDR_PANE_ID: 'w1:p1',
+                CLAUDE_CONFIG_DIR: '/home/u/.claude-work',
+            },
+        });
+        expect(script).not.toMatch(/export (CLAUDE_CODE_CHILD_SESSION|CLAUDECODE|CLAUDE_CODE_SESSION_ID|HERDR_PANE_ID)=/);
+        expect(script).toContain('unset CLAUDE_CODE_CHILD_SESSION');
+        expect(script).toContain(`export CLAUDE_CONFIG_DIR='/home/u/.claude-work'`);
+    });
+
     it('runs under sh: removes itself, applies env and cwd', () => {
         const dir = mkdtempSync(join(tmpdir(), 'happy-herdr-test-'));
         const file = join(dir, 'launch.sh');
