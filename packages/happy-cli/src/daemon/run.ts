@@ -32,8 +32,10 @@ import type { ResumeSessionOptions } from '@/api/apiMachine';
 import {
   buildSessionChildEnvironment,
   sanitizeSessionEnvironment,
+  sessionEnvironmentKeysToUnset,
   wrapTmuxCommandWithSessionEnvironmentSanitizer,
 } from './sessionEnvironment';
+import { getHerdrSpawnConfig, spawnInHerdr } from '@/utils/herdr';
 import { startHappyTerminalDaemon } from './happyTerminalBoot';
 import { appendDaemonSpawnModeArgs, shouldForwardDaemonPermissionMode } from './spawnModeArgs';
 import { hasPersistedProcessConflict, isPidAlive, machineBootTimeMs } from './sessionLiveness';
@@ -407,6 +409,60 @@ export async function startDaemon(): Promise<void> {
             type: 'error',
             errorMessage
           };
+        }
+
+        // herdr: opt-in via the daemon's own env (HAPPY_SPAWN_IN=herdr). The session
+        // runs in a herdr tab so it can be taken over locally (double space) instead of
+        // running headless. Falls through to tmux/regular spawning on any failure.
+        const herdrConfig = getHerdrSpawnConfig(process.env);
+        if (herdrConfig) {
+          const agent = options.agent === 'gemini' ? 'gemini' : (options.agent === 'codex' ? 'codex' : (options.agent === 'openclaw' ? 'openclaw' : (options.agent === 'agy' ? 'agy' : 'claude')));
+          const entrypoint = join(projectPath(), 'dist', 'index.mjs');
+          const cliArgs = [agent, '--happy-starting-mode', 'remote', '--started-by', 'daemon'];
+          appendDaemonSpawnModeArgs(cliArgs, options, agent);
+          if (options.resumeClaudeSessionId && agent === 'claude') {
+            cliArgs.push('--resume', options.resumeClaudeSessionId);
+          }
+          if (options.resumeCodexThreadId && agent === 'codex') {
+            cliArgs.push('--resume', options.resumeCodexThreadId);
+          }
+
+          const herdrResult = await spawnInHerdr({
+            config: herdrConfig,
+            cwd: directory,
+            argv: [process.execPath, '--no-warnings', '--no-deprecation', entrypoint, ...cliArgs],
+            entrypoint,
+            env: buildSessionChildEnvironment(ambientEnvironment, extraEnv),
+            unsetKeys: sessionEnvironmentKeysToUnset(extraEnv),
+          });
+
+          if (herdrResult.success && herdrResult.pid) {
+            const pid = herdrResult.pid;
+            const where = `herdr workspace '${herdrConfig.workspaceLabel}' (pane ${herdrResult.paneId})`;
+            pidToTrackedSession.set(pid, {
+              startedBy: 'daemon',
+              pid,
+              directoryCreated,
+              message: directoryCreated
+                ? `The path '${directory}' did not exist. We created a new folder and spawned a new session in ${where}.`
+                : `Spawned new session in ${where}. Open herdr and press space twice in that tab to continue locally.`,
+            });
+
+            logger.debug(`[DAEMON RUN] Waiting for session webhook for PID ${pid} (herdr)`);
+            return new Promise((resolve) => {
+              const timeout = setTimeout(() => {
+                pidToAwaiter.delete(pid);
+                logger.debug(`[DAEMON RUN] Session webhook timeout for PID ${pid} (herdr)`);
+                resolve({ type: 'error', errorMessage: `Session webhook timeout for PID ${pid} (herdr)` });
+              }, 15_000);
+              pidToAwaiter.set(pid, (completedSession) => {
+                clearTimeout(timeout);
+                logger.debug(`[DAEMON RUN] Session ${completedSession.happySessionId} fully spawned with webhook (herdr)`);
+                resolve({ type: 'success', sessionId: completedSession.happySessionId! });
+              });
+            });
+          }
+          logger.debug(`[DAEMON RUN] herdr spawn failed: ${herdrResult.error}, falling back`);
         }
 
         // Check if tmux is available and should be used
