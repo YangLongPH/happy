@@ -44,7 +44,31 @@ export interface HerdrSpawnResult {
 const PANE_OWNED_ENV_KEYS = new Set([
     'TERM', 'COLORTERM', 'TERM_PROGRAM', 'TERM_PROGRAM_VERSION',
     'COLUMNS', 'LINES', 'TMUX', 'TMUX_PANE', 'PWD', 'OLDPWD', 'SHLVL', '_',
+    // herdr injects the new pane's own caller context; the daemon's copy points
+    // at whatever pane it was started from.
+    'HERDR_PANE_ID', 'HERDR_TAB_ID', 'HERDR_WORKSPACE_ID',
 ]);
+
+/**
+ * Markers of the Claude Code process the daemon may have been started from
+ * (e.g. `happy daemon start` run by an agent's Bash tool). Inherited by the
+ * session, CLAUDE_CODE_CHILD_SESSION makes Claude Code treat it as a child
+ * and turn transcript saving off. Never forward them; unset them in the pane.
+ */
+export const PARENT_AGENT_ENV_KEYS = [
+    'CLAUDECODE',
+    'CLAUDE_CODE_CHILD_SESSION',
+    'CLAUDE_CODE_SESSION_ID',
+    'CLAUDE_CODE_SESSION_ATTENDED',
+    'CLAUDE_CODE_ENTRYPOINT',
+    'CLAUDE_CODE_EXECPATH',
+    'CLAUDE_CODE_MESSAGING_SOCKET',
+    'CLAUDE_CODE_MESSAGING_TOKEN',
+    'CLAUDE_AGENT_SDK_VERSION',
+    'CLAUDE_PID',
+    'CLAUDE_EFFORT',
+] as const;
+const PARENT_AGENT_ENV_KEY_SET = new Set<string>(PARENT_AGENT_ENV_KEYS);
 
 export function getHerdrSpawnConfig(env: NodeJS.ProcessEnv = process.env): HerdrSpawnConfig | null {
     if (env.HAPPY_SPAWN_IN !== 'herdr') {
@@ -76,11 +100,12 @@ export function buildLauncherScript(opts: {
     unsetKeys?: string[];
 }): string {
     const lines = ['#!/bin/sh', 'rm -rf "$(dirname "$0")"'];
-    for (const key of opts.unsetKeys ?? []) {
+    for (const key of [...(opts.unsetKeys ?? []), ...PARENT_AGENT_ENV_KEYS]) {
         if (ENV_KEY_RE.test(key)) lines.push(`unset ${key}`);
     }
     for (const [key, value] of Object.entries(opts.env)) {
         if (value === undefined || !ENV_KEY_RE.test(key) || PANE_OWNED_ENV_KEYS.has(key)) continue;
+        if (PARENT_AGENT_ENV_KEY_SET.has(key)) continue;
         lines.push(`export ${key}=${shQuote(value)}`);
     }
     lines.push(`cd ${shQuote(opts.cwd)} || exit 1`);
