@@ -30,7 +30,7 @@ vi.mock('@/ui/logger', () => ({
     },
 }));
 
-import { claudeLocalLauncher } from './claudeLocalLauncher';
+import { claudeLocalLauncher, localTurnBoundary } from './claudeLocalLauncher';
 
 type QueueHandler = (message: string, mode: { permissionMode: 'default' }) => void;
 type ScannerOptions = {
@@ -394,5 +394,78 @@ describe('claudeLocalLauncher', () => {
             type: 'message',
             message: `Process exited unexpectedly: ${sdkFailure.message}`,
         });
+    });
+
+    it('waits for the running local turn to end before switching for an app message', async () => {
+        const localRun = createDeferred<void>();
+        const observed: { queueHandler?: QueueHandler; localAbortSignal?: AbortSignal; scanner?: ScannerOptions } = {};
+        let queuedMessages = 0;
+
+        mockCreateSessionScanner.mockImplementation(async (opts: ScannerOptions) => {
+            observed.scanner = opts;
+            return { onNewSession: vi.fn(), cleanup: vi.fn(async () => {}) };
+        });
+        mockClaudeLocal.mockImplementation(async (opts: { abort: AbortSignal }) => {
+            observed.localAbortSignal = opts.abort;
+            await localRun.promise;
+        });
+
+        const session = {
+            sessionId: 'claude-session-1',
+            path: '/tmp/project',
+            client: {
+                sendClaudeSessionMessage: vi.fn(),
+                sendClaudeSessionMessageFromLocalTranscript: vi.fn(async () => {}),
+                closeClaudeSessionTurn: vi.fn(),
+                updateMetadata: vi.fn(),
+                rpcHandlerManager: { registerHandler: vi.fn() },
+            },
+            queue: {
+                reset: vi.fn(() => { queuedMessages = 0; }),
+                setOnMessage: vi.fn((handler: QueueHandler | null) => { observed.queueHandler = handler ?? undefined; }),
+                size: vi.fn(() => queuedMessages),
+            },
+            addSessionFoundCallback: vi.fn(),
+            removeSessionFoundCallback: vi.fn(),
+            onAbort: vi.fn(),
+            onSessionFound: vi.fn(),
+            onThinkingChange: vi.fn(),
+            consumeOneTimeFlags: vi.fn(),
+            claudeEnvVars: undefined,
+            claudeArgs: undefined,
+            mcpServers: {},
+            allowedTools: [],
+            hookSettingsPath: '/tmp/hook-settings.json',
+            sandboxConfig: undefined,
+        };
+
+        const launcher = claudeLocalLauncher(session as any);
+        await vi.waitFor(() => {
+            expect(observed.localAbortSignal).toBeDefined();
+            expect(observed.queueHandler).toBeDefined();
+        });
+        const now = () => new Date(Date.now() + 1000).toISOString();
+
+        observed.scanner!.onMessage({ type: 'user', uuid: 'u1', timestamp: now(), message: { content: 'do it' } });
+        queuedMessages = 1;
+        observed.queueHandler!('from app', { permissionMode: 'default' });
+        observed.scanner!.onMessage({ type: 'user', uuid: 'u2', timestamp: now(), message: { content: [{ type: 'tool_result', content: 'ok' }] } });
+        await new Promise((r) => setTimeout(r, 20));
+        expect(observed.localAbortSignal!.aborted).toBe(false);
+
+        observed.scanner!.onMessage({ type: 'system', subtype: 'turn_duration', uuid: 's1', timestamp: now() });
+        await vi.waitFor(() => expect(observed.localAbortSignal!.aborted).toBe(true));
+
+        localRun.resolve();
+        await expect(launcher).resolves.toEqual({ type: 'switch' });
+    });
+
+    it('reads turn boundaries from the local transcript', () => {
+        expect(localTurnBoundary({ type: 'user', uuid: 'a', message: { content: 'hi' } } as any)).toBe('start');
+        expect(localTurnBoundary({ type: 'user', uuid: 'a', message: { content: [{ type: 'text', text: 'hi' }] } } as any)).toBe('start');
+        expect(localTurnBoundary({ type: 'user', uuid: 'a', message: { content: [{ type: 'tool_result' }] } } as any)).toBeUndefined();
+        expect(localTurnBoundary({ type: 'user', uuid: 'a', isMeta: true, message: { content: 'x' } } as any)).toBeUndefined();
+        expect(localTurnBoundary({ type: 'user', uuid: 'a', message: { content: [{ type: 'text', text: '[Request interrupted by user]' }] } } as any)).toBe('end');
+        expect(localTurnBoundary({ type: 'system', uuid: 'a', subtype: 'turn_duration' } as any)).toBe('end');
     });
 });

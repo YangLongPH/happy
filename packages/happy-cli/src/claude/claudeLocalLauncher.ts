@@ -24,6 +24,24 @@ function isPublishedModel(published: string | undefined, model: string): boolean
     return published !== undefined && published.replace(/\[1m\]$/i, '') === model;
 }
 
+/**
+ * Turn boundaries in the local transcript: a typed prompt starts a turn, Claude Code's
+ * `turn_duration` record (or an interrupt) ends it. Tool calls in between keep it busy,
+ * which the fetch-based thinking flag does not (no request is in flight while a tool runs).
+ */
+export function localTurnBoundary(message: RawJSONLines): 'start' | 'end' | undefined {
+    const m = message as any;
+    if (m.type === 'system' && m.subtype === 'turn_duration') return 'end';
+    if (m.type !== 'user' || m.isSidechain === true || m.isMeta === true) return undefined;
+    const content = m.message?.content;
+    const texts: string[] = typeof content === 'string'
+        ? [content]
+        : Array.isArray(content) ? content.filter((b: any) => b?.type === 'text').map((b: any) => String(b.text ?? '')) : [];
+    if (texts.length === 0) return undefined; // tool results
+    if (texts.some((t) => t.startsWith('[Request interrupted by user'))) return 'end';
+    return 'start';
+}
+
 export type LauncherResult = { type: 'switch' } | { type: 'exit', code: number };
 
 export async function claudeLocalLauncher(session: Session): Promise<LauncherResult> {
@@ -31,6 +49,10 @@ export async function claudeLocalLauncher(session: Session): Promise<LauncherRes
     let scannerMessageChain = Promise.resolve();
     let lastTurnModel: string | undefined;
     const launchedAt = Date.now();
+    // An app message waits for the local turn to finish instead of killing it.
+    let turnBusy = false;
+    let switchPending = false;
+    let requestSwitch: (() => void) | null = null;
 
     // Create scanner
     const scanner = await createSessionScanner({
@@ -39,6 +61,18 @@ export async function claudeLocalLauncher(session: Session): Promise<LauncherRes
         env: { ...process.env, ...session.claudeEnvVars },
         onMessage: (message) => { 
             // Block SDK summary messages - we generate our own
+            // Replayed history (--resume) says nothing about the turn running now.
+            const timestamp = (message as { timestamp?: unknown }).timestamp;
+            const boundary = typeof timestamp === 'string' && Date.parse(timestamp) >= launchedAt
+                ? localTurnBoundary(message)
+                : undefined;
+            if (boundary) {
+                turnBusy = boundary === 'start';
+                if (!turnBusy && switchPending) {
+                    logger.debug('[local]: turn finished, switching to remote for queued app message');
+                    requestSwitch?.();
+                }
+            }
             if (message.type !== 'summary') {
                 // The terminal can switch models (/model): publish what local turns run,
                 // so an unpicked app composer shows and sends that model, not a stale one.
@@ -114,9 +148,17 @@ export async function claudeLocalLauncher(session: Session): Promise<LauncherRes
         // When to abort
         session.client.rpcHandlerManager.registerHandler('abort', doAbort); // Abort current process, clean queue and switch to remote mode
         session.client.rpcHandlerManager.registerHandler('switch', doSwitch); // When user wants to switch to remote mode
+        requestSwitch = () => { void doSwitch(); };
         session.queue.setOnMessage((_message: string, _mode) => {
             // Remote messages request control from the app. Stop local Claude
-            // so queued app messages can be picked up by remote mode now.
+            // so queued app messages can be picked up by remote mode — but only
+            // once the local turn is done; the explicit 'switch' RPC still
+            // switches right away.
+            if (turnBusy) {
+                logger.debug('[local]: app message while a local turn runs, switching after it');
+                switchPending = true;
+                return;
+            }
             void doSwitch();
         });
 
@@ -202,6 +244,7 @@ export async function claudeLocalLauncher(session: Session): Promise<LauncherRes
         session.client.rpcHandlerManager.registerHandler('abort', async () => { });
         session.client.rpcHandlerManager.registerHandler('switch', async () => { });
         session.queue.setOnMessage(null);
+        requestSwitch = null;
         
         // Remove session found callback
         session.removeSessionFoundCallback(scannerSessionCallback);
