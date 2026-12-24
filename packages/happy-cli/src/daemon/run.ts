@@ -36,6 +36,7 @@ import {
   wrapTmuxCommandWithSessionEnvironmentSanitizer,
 } from './sessionEnvironment';
 import { getHerdrSpawnConfig, spawnInHerdr } from '@/utils/herdr';
+import { resolveClaudeConfigDir } from '@/utils/claudeConfigDirCmd';
 import { startHappyTerminalDaemon } from './happyTerminalBoot';
 import { appendDaemonSpawnModeArgs, shouldForwardDaemonPermissionMode } from './spawnModeArgs';
 import { hasPersistedProcessConflict, isPidAlive, machineBootTimeMs } from './sessionLiveness';
@@ -371,6 +372,19 @@ export async function startDaemon(): Promise<void> {
         }
         if (options.resumeCodexThreadId) {
           extraEnv.HAPPY_FORK_CODEX_THREAD_ID = options.resumeCodexThreadId;
+        }
+        // One daemon, several Claude accounts: let HAPPY_CLAUDE_CONFIG_DIR_CMD pick
+        // the config dir unless the request already carries one.
+        const isClaudeAgent = !options.agent || options.agent === 'claude';
+        if (isClaudeAgent && !extraEnv.CLAUDE_CONFIG_DIR) {
+          const claudeConfigDir = await resolveClaudeConfigDir({
+            env: ambientEnvironment,
+            cwd: directory,
+            claudeSessionId: options.resumeClaudeSessionId,
+          });
+          if (claudeConfigDir) {
+            extraEnv.CLAUDE_CONFIG_DIR = claudeConfigDir;
+          }
         }
         logger.debug(`[DAEMON RUN] Environment variable keys (before expansion) (${Object.keys(extraEnv).length}): ${Object.keys(extraEnv).join(', ')}`);
 
@@ -902,11 +916,17 @@ export async function startDaemon(): Promise<void> {
         const lateConflict = resumeConflict(happySessionId);
         if (lateConflict) return lateConflict;
 
+        // Resume in the config dir that holds the transcript (see spawnSession).
+        const claudeConfigDir = flavor === 'claude'
+          ? await resolveClaudeConfigDir({ env: ambientEnvironment, cwd: launch.cwd, claudeSessionId: metadata.claudeSessionId })
+          : undefined;
+
         return spawnTrackedHappyProcess({
           args: launch.args,
           cwd: launch.cwd,
           reconnect: { happySessionId, happySessionMetadataFromLocalWebhook: metadata, encryption },
           env: buildSessionChildEnvironment(ambientEnvironment, {
+            ...(claudeConfigDir ? { CLAUDE_CONFIG_DIR: claudeConfigDir } : {}),
             HAPPY_RECONNECT_SESSION_ID: happySessionId,
             HAPPY_RECONNECT_ENCRYPTION_KEY: encodeBase64(encryption.encryptionKey),
             HAPPY_RECONNECT_ENCRYPTION_VARIANT: encryption.encryptionVariant,
